@@ -182,6 +182,14 @@ class SincromisorRTCClient:
         )
         if response.status_code != 200:
             msg = f"Offer response was invalid - {response.status_code}"
+            # 直接指定した接続先や配置変更で拒否されたときも、選び直す理由を伝える。
+            if response.status_code == 422:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and isinstance(body.get("error"), str):
+                    msg = f"{msg}: {body['error']}"
             self.logger.error(msg)
             raise RuntimeError(msg)
         return response.json()

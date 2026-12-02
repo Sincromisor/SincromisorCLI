@@ -4,17 +4,20 @@ import asyncio
 import json
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 from uuid import UUID
 
+import yaml
 from aiortc import AudioStreamTrack
 
 from src.SincromisorClient import SincromisorClientConfig, SincromisorRTCClient
 
 
 class ConfigTests(unittest.TestCase):
-    def test_server_config_accepts_empty_ice_servers(self):
-        data = {
+    def setUp(self):
+        self.data = {
             "config_url": "http://localhost:8080/api/v1/RTCSignalingServer/config.json",
             "talk_mode": "sincro",
             "sender_device": dict(
@@ -32,16 +35,49 @@ class ConfigTests(unittest.TestCase):
                 device="test",
             ),
         }
-        response = Mock()
-        response.json.return_value = {
+        self.server = {
             "offerURL": "/api/v1/RTCSignalingServer/offer",
             "candidateURL": "/api/v1/RTCSignalingServer/candidate",
             "iceServers": [],
+            "conversationModes": ["chat", "sincro"],
         }
-        with patch("requests.get", return_value=response):
-            config = SincromisorClientConfig(
-                **SincromisorClientConfig._merge_signaling_config(data)
-            )
+
+    def load_config(self, mode):
+        with TemporaryDirectory() as directory:
+            settings = Path(directory) / "config.yml"
+            settings.write_text(yaml.safe_dump({**self.data, "talk_mode": mode}))
+            with patch("requests.get") as get:
+                get.return_value.json.return_value = self.server
+                return SincromisorClientConfig.from_yaml(settings)
+
+    def test_chat_only_layout(self):
+        self.server["conversationModes"] = ["chat"]
+        with self.assertRaisesRegex(ValueError, "talk_mode=sincro.*chat"):
+            self.load_config("sincro")
+        for mode in ("chat", "echo", "playback"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.load_config(mode).talk_mode, mode)
+
+    def test_invalid_advertised_modes(self):
+        del self.server["conversationModes"]
+        with self.assertRaisesRegex(ValueError, "conversationModes"):
+            self.load_config("chat")
+        for modes in (None, [], "chat", ["chat", "echo"]):
+            with self.subTest(modes=modes):
+                self.server["conversationModes"] = modes
+                with self.assertRaisesRegex(ValueError, "conversationModes"):
+                    self.load_config("chat")
+
+    def test_direct_offer_url_can_be_used_without_discovery(self):
+        del self.data["config_url"]
+        self.data["offer_url"] = "http://localhost/offer"
+        self.assertEqual(
+            self.load_config("sincro").resolved_candidate_url,
+            "http://localhost/candidate",
+        )
+
+    def test_server_config_accepts_empty_ice_servers(self):
+        config = self.load_config("sincro")
         self.assertEqual(config.resolved_ice_servers, [])
         self.assertEqual(
             str(config.offer_url),
@@ -94,6 +130,25 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await self.client.run()
         self.assertEqual(self.client.rpc.connectionState, "closed")
+
+    async def test_rejected_offer_reports_server_reason(self):
+        response = Mock(status_code=422)
+        response.json.return_value = {"error": "この配置では利用できません。"}
+        with (
+            patch("requests.post", return_value=response),
+            self.assertRaisesRegex(RuntimeError, "422.*この配置では利用できません"),
+        ):
+            await self.client.run()
+        self.assertEqual(self.client.rpc.connectionState, "closed")
+
+    async def test_rejected_offer_without_json_keeps_status(self):
+        response = Mock(status_code=422)
+        response.json.side_effect = ValueError("invalid JSON")
+        with (
+            patch("requests.post", return_value=response),
+            self.assertRaisesRegex(RuntimeError, "Offer response was invalid - 422"),
+        ):
+            await self.client.run()
 
     async def test_offer_sends_request_identity(self):
         response = Mock(status_code=400)
@@ -194,15 +249,26 @@ class RTCIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     received.set()
 
         base = os.environ["SINCRO_RTC_TEST_URL"].rstrip("/")
+        # サーバーが返す接続先と診断モードを、通常起動と同じ設定経路で解決する。
+        settings = yaml.safe_load(Path("examples/config.yml").read_text())
+        settings.update(config_url=base + "/config.json", talk_mode=mode)
+        for key in ("sender_device", "receiver_device"):
+            settings[key]["device"] = "test"
+        with TemporaryDirectory() as directory:
+            config_file = Path(directory) / "config.yml"
+            config_file.write_text(yaml.safe_dump(settings))
+            config = await asyncio.to_thread(
+                SincromisorClientConfig.from_yaml, config_file
+            )
         player = Player()
         client = SincromisorRTCClient(
             ToneTrack(),
             player,
-            base + "/offer",
-            base + "/candidate",
-            None,
-            mode,
-            ice_servers=[],
+            str(config.offer_url),
+            config.resolved_candidate_url,
+            config.ice_server,
+            config.talk_mode,
+            ice_servers=config.resolved_ice_servers,
             shutdown_event=asyncio.Event(),
         )
         text_received = asyncio.Event()

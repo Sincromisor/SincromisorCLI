@@ -97,6 +97,8 @@ class AudioOutputDeviceConfig(AudioDeviceConfig):
 class SincromisorTalkMode(str, Enum):
     chat = "chat"
     sincro = "sincro"
+    echo = "echo"
+    playback = "playback"
 
 
 class RTCIceServerConfig(BaseModel):
@@ -165,6 +167,24 @@ class SincromisorClientConfig(BaseModel):
         response = requests.get(str(config_url), timeout=10)
         response.raise_for_status()
         server_config = response.json()
+        modes = (
+            server_config.get("conversationModes")
+            if isinstance(server_config, dict)
+            else None
+        )
+        if (
+            not isinstance(modes, list)
+            or not modes
+            or any(mode not in ("chat", "sincro") for mode in modes)
+        ):
+            raise ValueError("config.json の conversationModes が不正です。")
+        # 診断は会話モード一覧の対象外。通常の会話だけ音声デバイスを開く前に照合する。
+        selected = data.get("talk_mode")
+        if selected in ("chat", "sincro") and selected not in modes:
+            raise ValueError(
+                f"このサーバーでは talk_mode={selected} を利用できません。"
+                f"config.yml の talk_mode に {', '.join(modes)} を指定してください。"
+            )
         base_url = str(config_url)
 
         # config.yml 明示指定を優先し、未指定値のみ config.json から補完する。

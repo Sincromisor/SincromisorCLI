@@ -5,7 +5,8 @@ config_url: "https://sincromisor.example.com/api/v1/RTCSignalingServer/config.js
 # ice_server: "stun:stun.example.com:3478"
 # ice_servers:
 #   - urls: ["stun:stun.example.com:3478"]
-talk_mode: "sincro"
+# chat はすべての配置で利用可能。sincro の提供可否はサーバーの配置による。
+talk_mode: "chat"
 sender_device:
     channels: 1
     samplerate: 48000
